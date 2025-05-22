@@ -2,11 +2,13 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"container/heap"
 	"fmt"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 type URLValue struct {
@@ -39,10 +41,12 @@ func (h *MinHeap) Pop() interface{} {
 }
 
 const (
-	chunkSize           = 4 * 1024 * 1024
-	topN                = 10
-	requiredArgs        = 2
-	requiredPartsOfLine = 2
+	chunkSize         = 4 * 1024 * 1024
+	topN              = 10
+	requiredArgs      = 2
+	workerCount       = 4
+	requiredLineParts = 2
+	lineChanLength    = 10000
 )
 
 func main() {
@@ -61,11 +65,19 @@ func main() {
 
 	defer file.Close()
 
-	h := &MinHeap{}
-	heap.Init(h)
+	resultChan := make(chan *MinHeap, workerCount)
+	var wg sync.WaitGroup
+
+	lineChan := make(chan string, lineChanLength)
+
+	for i := 0; i < workerCount; i++ {
+		wg.Add(1)
+
+		go worker(lineChan, resultChan, &wg)
+	}
 
 	reader := bufio.NewReaderSize(file, chunkSize)
-	remaining := ""
+	remaining := make([]byte, 0, chunkSize)
 
 	for {
 		buf := make([]byte, chunkSize)
@@ -75,26 +87,49 @@ func main() {
 			break
 		}
 
-		data := remaining + string(buf[:n])
-		lines := strings.Split(data, "\n")
+		data := append(remaining, buf[:n]...)
+		lastNewLine := bytes.LastIndexByte(data, '\n')
 
-		for _, line := range lines[:len(lines)-1] {
-			processLine(line, h)
+		if lastNewLine >= 0 {
+			scanner := bufio.NewScanner(bytes.NewReader(data[:lastNewLine]))
+			for scanner.Scan() {
+				lineChan <- scanner.Text()
+			}
+			remaining = data[lastNewLine+1:]
+		} else {
+			remaining = data
 		}
-
-		remaining = lines[len(lines)-1]
 	}
 
-	if remaining != "" {
-		processLine(remaining, h)
+	if len(remaining) > 0 {
+		lineChan <- string(remaining)
 	}
 
-	results := make([]string, h.Len())
+	close(lineChan)
+	wg.Wait()
+	close(resultChan)
 
-	for i := h.Len() - 1; i >= 0; i-- {
-		item := heap.Pop(h)
-		if urlValue, ok := item.(URLValue); ok {
+	globalHeap := &MinHeap{}
+	heap.Init(globalHeap)
+
+	for workerHeap := range resultChan {
+		for _, item := range *workerHeap {
+			if globalHeap.Len() < topN || item.value > (*globalHeap)[0].value {
+				heap.Push(globalHeap, item)
+
+				if globalHeap.Len() > topN {
+					heap.Pop(globalHeap)
+				}
+			}
+		}
+	}
+	results := make([]string, globalHeap.Len())
+
+	for i := globalHeap.Len() - 1; i >= 0; i-- {
+		if urlValue, ok := heap.Pop(globalHeap).(URLValue); ok {
 			results[i] = urlValue.url
+		} else {
+			results[i] = ""
 		}
 	}
 
@@ -103,24 +138,31 @@ func main() {
 	}
 }
 
-func processLine(line string, h *MinHeap) {
-	parts := strings.Fields(line)
-	if len(parts) < requiredPartsOfLine {
-		return
-	}
+func worker(lineChan <-chan string, resultChan chan<- *MinHeap, wg *sync.WaitGroup) {
+	defer wg.Done()
+	localHeap := &MinHeap{}
+	heap.Init(localHeap)
 
-	url := parts[0]
+	for line := range lineChan {
+		parts := strings.Fields(line)
 
-	value, err := strconv.ParseInt(parts[1], 10, 64)
-	if err != nil {
-		return
-	}
+		if len(parts) < requiredLineParts {
+			continue
+		}
 
-	if h.Len() < topN || value > (*h)[0].value {
-		heap.Push(h, URLValue{url, value})
+		value, err := strconv.ParseInt(parts[1], 10, 64)
+		if err != nil {
+			continue
+		}
 
-		if h.Len() > topN {
-			heap.Pop(h)
+		if localHeap.Len() < topN || value > (*localHeap)[0].value {
+			heap.Push(localHeap, URLValue{parts[0], value})
+
+			if localHeap.Len() > topN {
+				heap.Pop(localHeap)
+			}
 		}
 	}
+
+	resultChan <- localHeap
 }
