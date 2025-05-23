@@ -102,8 +102,20 @@ func readFileInChunks(file *os.File, dataChan chan<- []byte) {
 			break
 		}
 
-		dataChan <- append(remaining, buf[:n]...)
-		remaining = remaining[:0]
+		buf = buf[:n]
+		lastNewLine := bytes.LastIndex(buf, []byte{'\n'})
+
+		var chunk []byte
+		if lastNewLine >= 0 {
+			chunk = append(remaining, buf[:lastNewLine+1]...)
+			remaining = make([]byte, len(buf[lastNewLine+1:]))
+			copy(remaining, buf[lastNewLine+1:])
+		} else {
+			remaining = append(remaining, buf...)
+			continue
+		}
+
+		dataChan <- chunk
 	}
 
 	if len(remaining) > 0 {
